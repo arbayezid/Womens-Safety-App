@@ -29,10 +29,11 @@ object AppChannels {
     const val DEVICE = "com.smartsafety.smart_safety/device"
     const val SMS = "com.smartsafety.smart_safety/sms"
     const val DEADLINE = "com.smartsafety.smart_safety/deadline"
+    const val FOLLOW_UP = "com.smartsafety.smart_safety/follow_up"
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    /** Device + SMS channels (identical handlers in every engine). */
+    /** Device, SMS and SOS follow-up channels (identical handlers in every engine). */
     fun registerShared(messenger: BinaryMessenger, context: Context) {
         val app = context.applicationContext
         MethodChannel(messenger, DEVICE).setMethodCallHandler { call, result ->
@@ -57,6 +58,16 @@ object AppChannels {
             }
         }
         MethodChannel(messenger, SMS).setMethodCallHandler { call, result -> onSmsCall(app, call, result) }
+        MethodChannel(messenger, FOLLOW_UP).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "start" -> result.success(SosFollowUpService.start(app))
+                "stop" -> {
+                    SosFollowUpService.stop(app)
+                    result.success(null)
+                }
+                else -> result.notImplemented()
+            }
+        }
     }
 
     /** Deadline channel for Dart -> native calls in the UI engine. */
@@ -71,7 +82,7 @@ object AppChannels {
                 val recipients = call.argument<List<String>>("recipients") ?: emptyList()
                 val message = call.argument<String>("message") ?: ""
                 val timeoutMs = (call.argument<Number>("timeoutMs") ?: 20000).toLong()
-                SmsSender.sendAsync(context, recipients, message, timeoutMs) { results ->
+                SmsSender.sendAsync(context, recipients, message, timeoutMs, call.argument<String>("tag")) { results ->
                     mainHandler.post { result.success(results) }
                 }
             }
@@ -112,7 +123,7 @@ object AppChannels {
      * fix is often a 50-150 m Wi-Fi estimate while this one, taken minutes earlier under open
      * sky, is accurate to a few metres.
      */
-    private fun lastGpsFix(context: Context): Map<String, Any>? {
+    private fun lastGpsFix(context: Context): Map<String, Any?>? {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) !=
             PackageManager.PERMISSION_GRANTED
         ) return null
@@ -124,6 +135,8 @@ object AppChannels {
                 "latitude" to fix.latitude,
                 "longitude" to fix.longitude,
                 "accuracy" to fix.accuracy.toDouble(),
+                "speed" to if (fix.hasSpeed()) fix.speed.toDouble() else null,
+                "bearing" to if (fix.hasBearing()) fix.bearing.toDouble() else null,
                 // Real time of the fix, from elapsed-realtime so a wrong wall clock cannot skew it.
                 "ageMs" to (SystemClock.elapsedRealtimeNanos() - fix.elapsedRealtimeNanos) / 1_000_000,
             )

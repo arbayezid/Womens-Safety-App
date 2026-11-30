@@ -11,6 +11,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../models/activity_model.dart';
 import '../models/contact_model.dart';
+import '../models/follow_up_session.dart';
+import '../models/location_fix.dart';
 import 'activity_service.dart';
 import 'auth_service.dart';
 import 'background_service.dart';
@@ -18,12 +20,16 @@ import 'contact_service.dart';
 import 'journey_service.dart';
 import 'live_tracking_service.dart';
 import 'native_sms_service.dart';
+import 'sms_budget.dart';
 import 'sms_settings.dart';
 import 'sos_location_warmer.dart';
 import 'safety_deadline_service.dart';
 import 'siren_service.dart';
 import 'sos_cloud_dispatcher.dart';
 import 'sos_escalation_service.dart';
+import 'sos_fix_source.dart';
+import 'sos_follow_up_service.dart';
+import 'sos_sms_formatter.dart';
 
 /// Data result object returned by [EmergencyService.triggerEmergency].
 class EmergencyResult {
@@ -195,6 +201,14 @@ class SosGate {
   }
 }
 
+/// Outcome of [EmergencyService.sendSosSms].
+class SosSmsOutcome {
+  /// Recipients the SMS did not go out to.
+  final List<String> failed;
+
+  const SosSmsOutcome({required this.failed});
+}
+
 class _SmsDispatchResult {
   final int sentCount;
   final List<String> failedList;
@@ -211,6 +225,16 @@ class _SmsDispatchResult {
     required this.permissionGranted,
     this.pendingCount = 0,
   });
+}
+
+/// The SOS location step's result. [fresh] is a fix taken in the last
+/// [EmergencyService.freshFixMaxAge] and is the only one ever sent as the live location.
+/// [stale] is an older position (Android's location cache) that is only shown as
+/// "Last seen ... (N min ago)": offline, it can be far from where the user is now.
+class _SosFix {
+  final LocationFix? fresh;
+  final LocationFix? stale;
+  const _SosFix({this.fresh, this.stale});
 }
 
 /// Central Singleton Service for handling One-Tap SOS Emergency triggers.
@@ -300,6 +324,13 @@ class EmergencyService {
   /// escalation arming) has finished. A background deadline run waits for it before exiting.
   Future<void> get postDispatchWork => _postDispatchWork;
 
+  /// The newest fresh fix taken during the active SOS (first SMS or follow-up), for the
+  /// escalation SMS. Null when there is none yet.
+  final ValueNotifier<Position?> latestFreshFix = ValueNotifier<Position?>(null);
+
+  /// The custom first sentence of the last SOS round, so a retry rebuilds the same message.
+  String? _lastCustomMessage;
+
   /// Restores active alert ID from SharedPreferences on app launch, but only while Firestore still
   /// says the alert is live. An ended or expired alert is cleared instead, and its tracking and
   /// escalation are not resumed. Offline, the stored ID is kept as before.
@@ -319,6 +350,7 @@ class EmergencyService {
             ? DateTime.fromMillisecondsSinceEpoch(savedStartMs)
             : await _fetchTriggeredAt(savedId);
         activeAlertIdNotifier.value = savedId;
+        unawaited(SosFollowUpService.instance.resume(savedId));
         debugPrint('[EmergencyService] 🔄 Restored active SOS alert ID: $savedId');
       }
     } catch (_) {}
@@ -350,10 +382,13 @@ class EmergencyService {
   /// Forgets the active alert's ID, start time and last-round status, in memory and on disk.
   Future<void> _forgetActiveAlertState({String? onlyIfId}) async {
     if (onlyIfId == null || activeAlertId == onlyIfId) {
+      latestFreshFix.value = null;
       activeAlertStartedAtNotifier.value = null;
       lastDispatchNotifier.value = null;
       activeAlertIdNotifier.value = null;
     }
+    // The alert is over: no follow-up location SMS for it any more.
+    await SosFollowUpService.instance.stop('sosEnded', alertId: onlyIfId);
     try {
       final prefs = await SharedPreferences.getInstance();
       if (onlyIfId == null || prefs.getString(_prefKeyActiveAlertId) == onlyIfId) {
@@ -383,6 +418,9 @@ class EmergencyService {
   Future<bool> markSafe({String? alertId}) async {
     final targetId = alertId ?? activeAlertId;
     debugPrint('[EmergencyService] 🛡️ Marking safe for SOS alert: $targetId');
+
+    // First: no more follow-up SMS, even if the cloud update below has to wait for internet.
+    await SosFollowUpService.instance.stop('markedSafe', endedAlertId: targetId);
 
     // 1. Resolve alert in Cloud Firestore
     if (targetId != null && targetId.isNotEmpty) {
@@ -569,7 +607,19 @@ class EmergencyService {
     if (!await SmsSettings.isEnabled()) return status;
     final round = _dispatchRound;
 
-    final retry = await _dispatchOfflineSms(recipients: status.smsFailed, smsBody: status.smsBody)
+    // The retry carries the current location instead of the first round's, which may have been
+    // only "last seen" or "getting live GPS", and is older in any case.
+    final fresh = await SosFixSource.instance.acquire(maxWait: _resendFixWait);
+    final String body = fresh != null
+        ? buildSosSmsMessage(
+            userName: AuthService.instance.displayName,
+            fix: fresh,
+            time: DateTime.now(),
+            customMessage: _lastCustomMessage,
+          )
+        : status.smsBody;
+
+    final retry = await _dispatchOfflineSms(recipients: status.smsFailed, smsBody: body, tag: 'first')
         .catchError((Object _) => _SmsDispatchResult(
               sentCount: 0,
               failedList: status.smsFailed,
@@ -592,7 +642,40 @@ class EmergencyService {
     if (round == _dispatchRound && lastDispatchNotifier.value != null) {
       lastDispatchNotifier.value = updated;
     }
+    unawaited(SosFollowUpService.instance.onManualRetry(failed: remaining, fix: fresh));
     return updated;
+  }
+
+  /// Sends one SOS SMS for [SosFollowUpService]. Messages still unconfirmed at the end count as
+  /// sent: Android keeps sending them, and a late failure is reported back under [tag].
+  Future<SosSmsOutcome> sendSosSms({
+    required List<String> recipients,
+    required String body,
+    required String tag,
+  }) async {
+    final result = await _dispatchOfflineSms(recipients: recipients, smsBody: body, tag: tag)
+        .catchError((Object _) => _SmsDispatchResult(
+              sentCount: 0,
+              failedList: recipients,
+              hasRecipients: true,
+              permissionGranted: true,
+            ));
+    return SosSmsOutcome(failed: result.failedList);
+  }
+
+  /// Shows an automatic retry of the first SMS in the status line, as a manual Retry would.
+  void applyAutoRetry({required List<String> attempted, required List<String> failed}) {
+    final status = lastDispatchNotifier.value;
+    if (status == null) return;
+    final reached =
+        status.smsFailed.where((r) => attempted.contains(r) && !failed.contains(r)).toList();
+    if (reached.isEmpty) return;
+    lastDispatchNotifier.value = status.copyWith(
+      smsSent: status.smsSent + reached.length,
+      smsFailed: status.smsFailed.where((r) => !reached.contains(r)).toList(),
+      reachedWithoutCloud: status._reachedWithoutCloud + reached.length,
+      reachedWithCloud: status._reachedWithCloud + reached.length,
+    );
   }
 
   /// The locally stored alert ID only counts if Firestore still says it is live.
@@ -796,56 +879,63 @@ class EmergencyService {
 
     debugPrint('[EmergencyService] 📋 Prepared ${recipients.length} SMS recipient(s): $recipients');
 
-    // Step 3: Get an accurate location for the one SOS SMS without delaying it: usually the warm
-    // GPS fix (instant), at most a 1.5 s wait. Capped at 3 s in total so a pending permission
-    // dialog can never stall the SMS.
-    Position? position;
-    String? mapUrl;
-
+    // Step 3: Get a location for the first SOS SMS without delaying it: usually the warm GPS fix
+    // (instant), at most a 1.5 s wait. Capped at 3 s in total so a pending permission dialog can
+    // never stall the SMS. Only a fix from the last [freshFixMaxAge] counts as the live location:
+    // offline (mobile data off) Android's cached position can be from far away, so an older one
+    // is texted only as "Last seen ... (N min ago)" and the follow-up SMS brings the real one.
+    // A re-send can afford to wait longer for a new fix: the contacts already have the first SMS.
+    final bool isResend = existingAlertId != null;
+    _SosFix fix = const _SosFix();
     try {
-      position = await _getCurrentLocation().timeout(const Duration(seconds: 3));
-      if (position != null) {
-        mapUrl = generateGoogleMapsUrl(position.latitude, position.longitude);
-        debugPrint('[EmergencyService] 📍 Acquired Live Location: ${position.latitude}, ${position.longitude}');
-        debugPrint('[EmergencyService] 🗺️ Maps URL: $mapUrl');
-      }
+      fix = await _getCurrentLocation(maxWait: isResend ? _resendFixWait : _preciseFixWait)
+          .timeout(isResend ? _resendFixWait + const Duration(seconds: 2) : const Duration(seconds: 3));
     } catch (e) {
       debugPrint('[EmergencyService] ⏱️ Live GPS acquisition warning or timed out: $e');
+      fix = _SosFix(fresh: SosFixSource.instance.best(), stale: SosFixSource.instance.newest);
     }
 
-    // If live location failed or timed out, immediately attempt fallback to last known position
-    if (position == null) {
+    // No position at all (e.g. the 3 s cap hit): Android's cached one, sorted by its age.
+    if (fix.fresh == null && fix.stale == null) {
       try {
-        debugPrint('[EmergencyService] 🔄 Falling back to last known position...');
-        position = await Geolocator.getLastKnownPosition()
+        final cached = await Geolocator.getLastKnownPosition()
             .timeout(const Duration(seconds: 1), onTimeout: () => null);
-        if (position != null) {
-          mapUrl = generateGoogleMapsUrl(position.latitude, position.longitude);
-          debugPrint('[EmergencyService] 📍 Fallback to Last Known Location: ${position.latitude}, ${position.longitude}');
+        if (cached != null) {
+          final f = LocationFix.fromPosition(cached);
+          fix = f.ageAt(DateTime.now()) < freshFixMaxAge ? _SosFix(fresh: f) : _SosFix(stale: f);
         }
       } catch (lastErr) {
-        debugPrint('[EmergencyService] ❌ Fallback Location also failed: $lastErr');
+        debugPrint('[EmergencyService] ❌ Cached location also failed: $lastErr');
       }
     }
 
-    if (mapUrl == null) {
-      debugPrint('[EmergencyService] ⚠️ GPS unavailable; proceeding with emergency message so SMS dispatch is not blocked.');
-    }
+    final LocationFix? freshFix = fix.fresh;
+    final LocationFix? staleFix = freshFix == null ? fix.stale : null;
+    // The cloud alert still gets the stale position (marked as stale) so guardians see something.
+    final Position? position = (freshFix ?? staleFix)?.toPosition();
+    final String? mapUrl =
+        position != null ? generateGoogleMapsUrl(position.latitude, position.longitude) : null;
 
-    // A cached position older than 2 minutes is not a live fix, and a Wi-Fi / cell fix (used
-    // only when GPS never got precise) can be 100 m+ off: the SMS then says "Approx. location".
-    final bool hasLiveFix = position != null &&
-        DateTime.now().difference(position.timestamp).abs() < const Duration(minutes: 2);
-    final bool hasPreciseFix = hasLiveFix && _isPrecise(position);
-    if (position != null) {
-      debugPrint('[EmergencyService] 📍 Fix accuracy: ${position.accuracy.toStringAsFixed(0)} m '
-          '(live: $hasLiveFix, precise: $hasPreciseFix)');
+    final bool hasPreciseFix = freshFix != null && _isPrecise(freshFix);
+    // A new alert never inherits a fix from an earlier one (a re-send keeps its alert's fix).
+    if (existingAlertId == null) latestFreshFix.value = null;
+    if (freshFix != null) {
+      latestFreshFix.value = freshFix.toPosition();
+      debugPrint('[EmergencyService] 📍 Live fix: ${freshFix.accuracy.toStringAsFixed(0)} m, '
+          '${freshFix.ageAt(DateTime.now()).inSeconds} s old (precise: $hasPreciseFix)');
+    } else if (staleFix != null) {
+      debugPrint('[EmergencyService] ⚠️ No live fix yet; last seen '
+          '${staleFix.ageAt(DateTime.now()).inMinutes} min ago. '
+          'Sending now, the current location follows by SMS once GPS locks.');
+    } else {
+      debugPrint('[EmergencyService] ⚠️ GPS unavailable; sending now, the location follows once GPS locks.');
     }
+    final String userName = AuthService.instance.displayName;
+    _lastCustomMessage = customMessage;
     final String smsBody = buildSosSmsMessage(
-      userName: AuthService.instance.displayName,
-      latitude: position?.latitude,
-      longitude: position?.longitude,
-      accuracyMeters: hasPreciseFix ? null : position?.accuracy,
+      userName: userName,
+      fix: freshFix,
+      lastSeen: staleFix,
       time: DateTime.now(),
       customMessage: customMessage,
     );
@@ -857,6 +947,7 @@ class EmergencyService {
         ? Future<String?>.value(existingAlertId)
         : SosCloudDispatcher.instance.triggerCloudSos(
             position: position,
+            positionIsStale: freshFix == null,
             source: source,
             origin: origin.name,
             customNote: customMessage,
@@ -888,11 +979,13 @@ class EmergencyService {
           // An SOS during Followed Mode or a Safe Journey takes the journey over
           unawaited(_linkActiveJourney(alertId, journeyId: linkedJourneyId, isDuress: isDuress));
 
-          // Start throttled live tracking for active SOS
+          // Start throttled live tracking for active SOS. Only a fresh fix is written as the
+          // live location (the follow-up may already have one by now); never a stale one.
+          final latest = latestFreshFix.value;
           await LiveTrackingService.instance.startTrackingSession(
             sessionType: 'sos',
             documentId: alertId,
-            initialPosition: position,
+            initialPosition: latest != null && _ageOf(latest) < freshFixMaxAge ? latest : null,
           );
 
           // Start foreground background service. A duress alert keeps the calculator disguise
@@ -908,7 +1001,10 @@ class EmergencyService {
           await SosEscalationService.instance.startEscalation(
             alertId: alertId,
             senderName: AuthService.instance.displayName,
-            mapsUrl: mapUrl,
+            // Its SMS prefers a newer GPS fix when it runs; this is only the fallback.
+            mapsUrl: staleFix != null && mapUrl != null
+                ? '$mapUrl (last seen ${formatAgo(staleFix.ageAt(DateTime.now()))})'
+                : mapUrl,
           );
         }
       }).catchError((_) {});
@@ -934,8 +1030,13 @@ class EmergencyService {
     // this round's status is published, the status is simply built from it.
     _SmsDispatchResult? confirmedSms;
     bool statusPublished = false;
+    String? followUpAlertId;
     void applyConfirmedSms(_SmsDispatchResult confirmed) {
       confirmedSms = confirmed;
+      final alertId = followUpAlertId;
+      if (alertId != null) {
+        unawaited(SosFollowUpService.instance.onFirstSmsConfirmed(alertId, confirmed.failedList));
+      }
       if (!statusPublished) return;
       final current = lastDispatchNotifier.value;
       if (round != _dispatchRound || current == null) return;
@@ -956,6 +1057,7 @@ class EmergencyService {
         smsBody: smsBody,
         confirmWait: _smsConfirmWait,
         onConfirmed: applyConfirmedSms,
+        tag: 'first',
       ).catchError((err) {
         debugPrint('[EmergencyService] ❌ SMS dispatch future error: $err');
         final bool isPermissionDenied = err.toString().contains('permission_denied') ||
@@ -979,6 +1081,28 @@ class EmergencyService {
     // SMS is sent in the background only: the app never switches to the Messages app on its own.
     // Anyone not reached shows up in the alert banner with a Retry button instead.
     const bool composerOpened = false;
+
+    // Follow-up SMS from here on: the promised location, automatic retries and the numbered updates.
+    // Never delays this round. A round without an alert document still completes its first SMS.
+    if (recipients.isNotEmpty && smsResult.permissionGranted) {
+      final followUp = cloudFuture.then((alertId) {
+        final id = alertId ?? FollowUpSession.newLocalAlertId();
+        followUpAlertId = id;
+        return SosFollowUpService.instance.onSosRound(SosSmsRound(
+          alertId: id,
+          silent: isDuress,
+          userName: userName,
+          customMessage: customMessage,
+          recipients: recipients,
+          failed: (confirmedSms ?? smsResult).failedList,
+          fix: freshFix,
+          triggeredAt: triggerStartedAt,
+        ));
+      }).catchError((Object e) {
+        debugPrint('[EmergencyService] Follow-up SMS notice: $e');
+      });
+      _postDispatchWork = Future.wait<void>([_postDispatchWork, followUp]);
+    }
 
     // 3. Evaluate Cloud SOS:
     // If SMS went out (sent or still being confirmed), check if Cloud SOS already finished fast
@@ -1107,6 +1231,7 @@ class EmergencyService {
     required String smsBody,
     Duration? confirmWait,
     void Function(_SmsDispatchResult confirmed)? onConfirmed,
+    String? tag,
   }) async {
     final List<String> validRecipients = recipients
         .map((r) => r.trim())
@@ -1154,7 +1279,17 @@ class EmergencyService {
         );
       }
 
-      final nativeFuture = NativeSmsService.instance.send(validRecipients, smsBody);
+      // Counted before sending, so a follow-up decided meanwhile already sees it.
+      final int expectedSms = validRecipients.length * smsSegments(smsBody);
+      await SmsBudgetStore.record(expectedSms)
+          .timeout(const Duration(milliseconds: 300), onTimeout: () {});
+
+      final nativeFuture = NativeSmsService.instance.send(validRecipients, smsBody, tag: tag).then((results) {
+        // Recipients tried on a second SIM cost more than expected.
+        final int handed = results?.fold<int>(0, (total, r) => total + r.parts) ?? 0;
+        unawaited(SmsBudgetStore.record(handed - expectedSms));
+        return results;
+      });
       List<SmsSendResult>? nativeResults;
       if (confirmWait != null) {
         bool stillConfirming = false;
@@ -1301,15 +1436,19 @@ class EmergencyService {
   }
 
   /// Builds the SOS SMS text:
-  /// `EMERGENCY! [Name] needs help. Live location: https://maps.google.com/?q=LAT,LNG  Time: [time]`
+  /// `EMERGENCY! [Name] needs help. Live location: https://maps.google.com/?q=LAT,LNG at 22:42
+  /// +/-12m 45km/h NE  Sent: [time]` (the first time is when the fix was taken).
   /// A [customMessage] (fall, journey, duress...) replaces the first sentence; location and time
   /// are always appended so every SOS SMS carries a working map link.
-  /// With [accuracyMeters] (a coarse Wi-Fi / cell fix) the link is labelled as approximate.
+  /// A coarse Wi-Fi / cell [fix] is labelled as approximate.
+  ///
+  /// [fix] must be a fresh one. Without it, the SMS says the live location is on its way, and
+  /// [lastSeen] (an older cached position) is shown only with its own time and age, never as
+  /// the live location: offline, it can be far from where the user is now.
   String buildSosSmsMessage({
     required String userName,
-    double? latitude,
-    double? longitude,
-    double? accuracyMeters,
+    LocationFix? fix,
+    LocationFix? lastSeen,
     required DateTime time,
     String? customMessage,
   }) {
@@ -1317,15 +1456,40 @@ class EmergencyService {
     final intro = (customMessage != null && customMessage.trim().isNotEmpty)
         ? customMessage.trim()
         : 'EMERGENCY! $name needs help.';
-    if (latitude == null || longitude == null) {
-      return '$intro Live location: Location unavailable  Time: ${formatSmsTime(time)}';
+    if (fix == null) {
+      const pending = 'Getting live GPS location, will text it shortly.';
+      if (lastSeen == null) {
+        return '$intro $pending  Sent: ${formatSmsTime(time)}';
+      }
+      final link = buildSmsMapsLink(lastSeen.latitude, lastSeen.longitude);
+      return '$intro $pending Last seen: $link ${smsAccuracy(lastSeen)} '
+          'at ${smsHourMinute(lastSeen.timestamp)} (${formatAgo(lastSeen.ageAt(time))})  '
+          'Sent: ${formatSmsTime(time)}';
     }
-    final link = buildSmsMapsLink(latitude, longitude);
-    final label = (accuracyMeters != null && accuracyMeters > _preciseFixMeters)
-        ? 'Approx. location (within ${accuracyMeters.round()} m)'
-        : 'Live location';
-    return '$intro $label: $link  Time: ${formatSmsTime(time)}';
+    final link = buildSmsMapsLink(fix.latitude, fix.longitude);
+    final taken = 'at ${smsHourMinute(fix.timestamp)}';
+    final motion = smsMotion(fix, time);
+    final location = fix.accuracy > _preciseFixMeters
+        ? 'Approx. location (within ${fix.accuracy.round()} m): $link $taken $motion'
+        : 'Live location: $link $taken ${smsAccuracy(fix)} $motion';
+    return '$intro $location  Sent: ${formatSmsTime(time)}';
   }
+
+  /// How long ago a fix was taken, e.g. `just now`, `35 min ago`, `2 h 10 min ago`.
+  String formatAgo(Duration age) {
+    final a = age.isNegative ? Duration.zero : age;
+    if (a.inMinutes < 1) return 'just now';
+    if (a.inHours < 1) return '${a.inMinutes} min ago';
+    if (a.inDays < 1) {
+      final m = a.inMinutes % 60;
+      return m == 0 ? '${a.inHours} h ago' : '${a.inHours} h $m min ago';
+    }
+    return a.inDays == 1 ? '1 day ago' : '${a.inDays} days ago';
+  }
+
+  /// A fix younger than this is the user's live location. Anything older may be from
+  /// somewhere else entirely (e.g. mobile data off since then while travelling).
+  static const Duration freshFixMaxAge = Duration(minutes: 2);
 
   /// A GPS fix at least this accurate is sent as the live location.
   static const double _preciseFixMeters = 30;
@@ -1334,25 +1498,33 @@ class EmergencyService {
   /// sending the best one it has. Kept short: the SMS must go out at once.
   static const Duration _preciseFixWait = Duration(milliseconds: 1500);
 
+  /// How long a re-send, a retry or a follow-up tries for a fresh fix.
+  static const Duration _resendFixWait = Duration(seconds: 12);
+
   /// How long an SOS round waits for the network to confirm its SMS before reporting back.
   /// Messages still unconfirmed by then are already with the radio (Android keeps sending them):
   /// they show as "sending" and the status updates once the real results arrive.
   static const Duration _smsConfirmWait = Duration(milliseconds: 1500);
 
-  bool _isPrecise(Position? p) => p != null && p.accuracy > 0 && p.accuracy <= _preciseFixMeters;
+  bool _isPrecise(LocationFix f) => f.effectiveErrorAt(DateTime.now()) <= _preciseFixMeters;
 
   /// Short Google Maps link that opens on any phone (smartphone browser or Maps app).
   String buildSmsMapsLink(double latitude, double longitude) {
-    return 'https://maps.google.com/?q=${latitude.toStringAsFixed(6)},${longitude.toStringAsFixed(6)}';
+    return 'https://maps.google.com/?q=${smsCoordinates(latitude, longitude)}';
   }
 
   /// Formats e.g. `10:42 PM, 30 Oct 2026`.
   String formatSmsTime(DateTime time) {
     const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    return '${formatSmsClock(time)}, ${time.day} ${months[time.month - 1]} ${time.year}';
+  }
+
+  /// Formats e.g. `10:42 PM`.
+  String formatSmsClock(DateTime time) {
     final hour12 = time.hour % 12 == 0 ? 12 : time.hour % 12;
     final minute = time.minute.toString().padLeft(2, '0');
     final period = time.hour < 12 ? 'AM' : 'PM';
-    return '$hour12:$minute $period, ${time.day} ${months[time.month - 1]} ${time.year}';
+    return '$hour12:$minute $period';
   }
 
   /// Formats an ultra-concise, single-segment GSM-7 emergency SMS message.
@@ -1368,8 +1540,11 @@ class EmergencyService {
     return 'https://www.google.com/maps/search/?api=1&query=$latitude,$longitude';
   }
 
-  /// Checks & requests real-time location service status and permissions with 5s timeout.
-  Future<Position?> _getCurrentLocation() async {
+  /// Checks location service status and permissions, then finds the best location for an SOS SMS,
+  /// waiting at most [maxWait] for a fresh one. Only a fix younger than [freshFixMaxAge] is returned
+  /// as [_SosFix.fresh]; an older cached one comes back as [_SosFix.stale] and is never presented
+  /// as the live location.
+  Future<_SosFix> _getCurrentLocation({required Duration maxWait}) async {
     // 1. Check if location services are enabled on device
     bool serviceEnabled = false;
     try {
@@ -1381,7 +1556,7 @@ class EmergencyService {
 
     if (!serviceEnabled) {
       debugPrint('[EmergencyService] ⚠️ GPS location services are disabled on device.');
-      return null;
+      return const _SosFix();
     }
 
     // 2. Check location permissions
@@ -1390,94 +1565,48 @@ class EmergencyService {
       permission = await Geolocator.requestPermission();
       if (permission == LocationPermission.denied) {
         debugPrint('[EmergencyService] ⚠️ Location permission was denied by user.');
-        return null;
+        return const _SosFix();
       }
     }
 
     if (permission == LocationPermission.deniedForever) {
       debugPrint('[EmergencyService] ⚠️ Location permissions are permanently denied.');
-      return null;
+      return const _SosFix();
     }
 
-    // 3. Instant and accurate: GPS is kept warm while the app is open ([SosLocationWarmer]), so a
-    // precise fix is normally ready the moment SOS is pressed. Otherwise a fresh precise
-    // last-known fix is used, and only then does it wait briefly ([_preciseFixWait]) for GPS,
-    // sending the best fix it has rather than delaying the SMS.
-    final Position? warm = SosLocationWarmer.instance.latestFix;
-    if (warm != null && _isPrecise(warm) && _ageOf(warm) < const Duration(seconds: 60)) {
-      debugPrint('[EmergencyService] Using warm GPS fix (${warm.accuracy.round()} m, ${_ageOf(warm).inSeconds}s old)');
-      return warm;
+    // 3. GPS is kept warm while the app is open ([SosLocationWarmer]), so a fix from the last few
+    // seconds is normally ready the moment SOS is pressed and nothing waits. Otherwise this waits
+    // at most [maxWait] and sends the fix with the lowest estimated error now (accuracy plus how
+    // far the user may have travelled since), not the one with the best raw accuracy.
+    final source = SosFixSource.instance;
+    LocationFix? stale;
+    void offer(Position? p) {
+      if (p == null) return;
+      final f = LocationFix.fromPosition(p);
+      source.add(f);
+      final current = stale;
+      if (current == null || f.timestamp.isAfter(current.timestamp)) stale = f;
     }
-    Position? lastKnown;
+
+    final warm = SosLocationWarmer.instance.latestFix;
+    offer(warm);
     try {
-      lastKnown = await Geolocator.getLastKnownPosition();
-      if (lastKnown != null && _isPrecise(lastKnown) && _ageOf(lastKnown) < const Duration(seconds: 30)) {
-        debugPrint('[EmergencyService] Using fresh last-known fix (${lastKnown.accuracy.round()} m)');
-        return lastKnown;
-      }
+      offer(await Geolocator.getLastKnownPosition());
     } catch (_) {}
+    offer(await SosLocationWarmer.instance.lastGpsFix());
 
-    // Best recent fix so far; the stream below can only improve on it.
-    Position? best;
-    for (final candidate in [warm, lastKnown]) {
-      if (candidate == null || _ageOf(candidate) > const Duration(minutes: 2)) continue;
-      final current = best;
-      if (current == null || candidate.accuracy < current.accuracy) best = candidate;
+    // GPS is already running and reported moments ago: for the first SMS, waiting any longer would
+    // not help.
+    final bool gpsAlreadyTried = maxWait == _preciseFixWait &&
+        warm != null &&
+        _ageOf(warm) < const Duration(seconds: 10);
+    final fresh = gpsAlreadyTried ? source.best() : await source.acquire(maxWait: maxWait);
+    if (fresh != null && fresh.ageAt(DateTime.now()) < freshFixMaxAge) {
+      debugPrint('[EmergencyService] Using $fresh');
+      return _SosFix(fresh: fresh);
     }
-    // GPS already warm (a fix in the last minute) but not precise: it has been trying for a
-    // while, so waiting longer would not help. Send now instead of waiting.
-    final bool gpsAlreadyTried = warm != null && _ageOf(warm) < const Duration(seconds: 60);
-    StreamSubscription<Position>? sub;
-    final completer = Completer<Position?>();
-    if (gpsAlreadyTried) completer.complete(null);
-    try {
-      if (!gpsAlreadyTried) {
-        sub = Geolocator.getPositionStream(
-          locationSettings: const LocationSettings(accuracy: LocationAccuracy.best),
-        ).listen(
-          (p) {
-            final current = best;
-            if (current == null || (p.accuracy > 0 && p.accuracy < current.accuracy)) best = p;
-            if (_isPrecise(p) && !completer.isCompleted) completer.complete(p);
-          },
-          onError: (Object e) {
-            debugPrint('[EmergencyService] GPS stream notice: $e');
-            if (!completer.isCompleted) completer.complete(null);
-          },
-        );
-      }
-      final precise = await completer.future.timeout(_preciseFixWait, onTimeout: () => null);
-      if (precise != null) return precise;
-    } catch (e) {
-      debugPrint('[EmergencyService] Precise GPS notice: $e');
-    } finally {
-      await sub?.cancel();
-    }
-
-    // Indoors the live fix is a Wi-Fi / cell estimate (50-150 m). The phone's last real GPS
-    // fix, taken under open sky up to 30 min ago, is used instead when it lies inside that
-    // estimate's uncertainty circle: then it cannot be further off than the estimate itself,
-    // and is usually within a few metres.
-    final coarse = best ?? lastKnown;
-    final gps = await SosLocationWarmer.instance.lastGpsFix();
-    if (gps != null && _isPrecise(gps) && _ageOf(gps) < const Duration(minutes: 30)) {
-      final agrees = coarse == null ||
-          Geolocator.distanceBetween(coarse.latitude, coarse.longitude, gps.latitude, gps.longitude) <=
-              coarse.accuracy;
-      if (agrees) {
-        debugPrint('[EmergencyService] Using last GPS fix (${gps.accuracy.round()} m, '
-            '${_ageOf(gps).inMinutes} min old) inside the ${coarse?.accuracy.round()} m live estimate');
-        return gps;
-      }
-    }
-
-    final fallback = best;
-    if (fallback != null) {
-      debugPrint('[EmergencyService] No precise GPS fix${gpsAlreadyTried ? ' (GPS warm)' : ' in ${_preciseFixWait.inSeconds}s'}; '
-          'using the best one (${fallback.accuracy.round()} m)');
-      return fallback;
-    }
-    return lastKnown;
+    // Nothing fresh: the most recent of the old positions, shown only as "last seen".
+    return _SosFix(stale: stale ?? source.newest);
   }
 
   Duration _ageOf(Position p) => DateTime.now().difference(p.timestamp).abs();

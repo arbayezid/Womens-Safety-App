@@ -5,6 +5,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:geolocator/geolocator.dart';
 
+import 'sos_fix_source.dart';
+
 /// Keeps GPS warm while the app is on screen, so an SOS can text an accurate location the
 /// moment the button is pressed instead of waiting for GPS to lock on.
 ///
@@ -65,6 +67,7 @@ class SosLocationWarmer with WidgetsBindingObserver {
   }
 
   void _onFix(Position p) {
+    SosFixSource.instance.addPosition(p);
     final current = _latest;
     final currentAge = current == null ? null : DateTime.now().difference(current.timestamp);
     // Take the new fix if there is none, the old one is getting stale, or it is not worse
@@ -92,9 +95,9 @@ class SosLocationWarmer with WidgetsBindingObserver {
         timestamp: DateTime.now().subtract(Duration(milliseconds: ageMs)),
         altitude: 0,
         altitudeAccuracy: 0,
-        heading: 0,
+        heading: (raw['bearing'] as num?)?.toDouble() ?? 0,
         headingAccuracy: 0,
-        speed: 0,
+        speed: (raw['speed'] as num?)?.toDouble() ?? 0,
         speedAccuracy: 0,
         hasAccuracy: true,
       );

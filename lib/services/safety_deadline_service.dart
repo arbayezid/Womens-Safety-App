@@ -20,6 +20,7 @@ import 'journey_service.dart';
 import 'notification_service.dart';
 import 'ride_checkin_service.dart';
 import 'sos_escalation_service.dart';
+import 'sos_follow_up_service.dart';
 
 // ── Pure deadline rules (unit-tested) ────────────────────────────────────────
 
@@ -172,6 +173,8 @@ class SafetyDeadlineService {
           // ESP32 pendant button, forwarded by the native pendant link while the app is open.
           Esp32BleService.instance.handleHardwareSosTrigger(reason: 'ESP32 Hardware Button');
           return 'sent';
+        case 'followUpTick':
+          return SosFollowUpService.instance.onTick(args, headless: false);
       }
       throw MissingPluginException(call.method);
     });
@@ -431,6 +434,11 @@ class SafetyDeadlineService {
     bool? prepared;
     _channel.setMethodCallHandler((call) async {
       final args = Map<String, dynamic>.from(call.arguments as Map? ?? const {});
+      // Needs no account: an SOS in progress keeps its follow-up SMS going from the stored session.
+      if (call.method == 'followUpTick') {
+        prepared ??= await _prepareHeadlessContext();
+        return SosFollowUpService.instance.onTick(args, headless: true);
+      }
       prepared ??= await _prepareHeadlessContext();
       if (prepared != true) return 'skipped';
       switch (call.method) {
@@ -476,8 +484,8 @@ class SafetyDeadlineService {
     return true;
   }
 
-  /// Lets the SOS pipeline finish its follow-up work (tracking session, escalation arming,
-  /// Firestore writes) before native code destroys the headless engine.
+  /// Lets the SOS pipeline finish its follow-up work (tracking session, escalation arming, starting
+  /// the follow-up SMS, Firestore writes) before native code may destroy the headless engine.
   static Future<void> _settleHeadlessWork() async {
     try {
       await EmergencyService.instance.postDispatchWork.timeout(const Duration(seconds: 45));

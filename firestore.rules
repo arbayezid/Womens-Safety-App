@@ -219,6 +219,9 @@ service cloud.firestore {
           'address',
           'google_maps_url',
           'location',
+          // Set false once a live GPS fix replaces an old "last seen" position
+          'locationStale',
+          'locationFixedAt',
           'recipientUids',
           'recipientEmails',
           'escalationLevel',

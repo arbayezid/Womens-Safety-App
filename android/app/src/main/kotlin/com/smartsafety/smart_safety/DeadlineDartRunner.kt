@@ -48,15 +48,30 @@ object DeadlineDartRunner {
      */
     private var inFlight = 0
 
-    fun run(context: Context, method: String, args: Map<String, Any?>, done: (Any?) -> Unit) {
+    /** With [timeoutMs], answers null after that long (e.g. the engine was destroyed during the call). */
+    fun run(
+        context: Context,
+        method: String,
+        args: Map<String, Any?>,
+        timeoutMs: Long = 0,
+        done: (Any?) -> Unit,
+    ) {
         inFlight++
         var answered = false
+        var timeout: Runnable? = null
         val onDone: (Any?) -> Unit = { result ->
             if (!answered) {
                 answered = true
+                timeout?.let(handler::removeCallbacks)
                 inFlight = (inFlight - 1).coerceAtLeast(0)
                 done(result)
             }
+        }
+        if (timeoutMs > 0) {
+            timeout = Runnable {
+                Log.w(TAG, "$method did not answer in $timeoutMs ms")
+                onDone(null)
+            }.also { handler.postDelayed(it, timeoutMs) }
         }
         val main = mainMessenger
         if (main != null) {
@@ -141,8 +156,12 @@ object DeadlineDartRunner {
         calls.forEach { it.onDone(null) }
     }
 
-    /** Releases the headless engine once no deadline or pendant work is running. */
+    /** Releases the headless engine once no deadline, pendant or SOS follow-up work is running. */
     fun destroyHeadless() {
+        if (SosFollowUpService.isRunning && mainMessenger == null) {
+            Log.i(TAG, "Headless engine kept for the SOS follow-up")
+            return
+        }
         if (inFlight > 0) {
             Log.i(TAG, "Headless engine kept: $inFlight call(s) still running")
             return

@@ -43,7 +43,19 @@ object SmsSender {
     private val executor = Executors.newSingleThreadExecutor()
     private val pending = ConcurrentHashMap<String, Tracker>()
 
-    private class Tracker(parts: Int) {
+    /** Messages reported as pending (unconfirmed when the wait ended) that may still fail. */
+    private val late = ConcurrentHashMap<String, Late>()
+
+    /**
+     * Told when a message that was reported as pending has failed after all, with the tag it was
+     * sent with. The SOS follow-up re-sends it.
+     */
+    @Volatile
+    var lateFailureListener: ((recipient: String, tag: String) -> Unit)? = null
+
+    private class Late(val recipient: String, val tag: String)
+
+    private class Tracker(val parts: Int) {
         val latch = CountDownLatch(parts)
         val codes: MutableList<Int> = Collections.synchronizedList(mutableListOf())
     }
@@ -55,18 +67,22 @@ object SmsSender {
 
     private class Outcome(val status: String, val error: String?, val subscriptionId: Int)
 
-    /** Sends on a worker thread; [callback] receives one map per recipient (recipient, status, error). */
+    /**
+     * Sends on a worker thread; [callback] receives one map per recipient (recipient, status, error,
+     * and parts: how many SMS were handed to the radio for it, over all SIMs tried).
+     */
     fun sendAsync(
         context: Context,
         recipients: List<String>,
         message: String,
         timeoutMs: Long,
+        tag: String?,
         callback: (List<Map<String, Any?>>) -> Unit,
     ) {
         val app = context.applicationContext
         executor.execute {
             val results = try {
-                send(app, recipients, message, timeoutMs)
+                send(app, recipients, message, timeoutMs, tag)
             } catch (e: Exception) {
                 Log.e(TAG, "SMS dispatch crashed", e)
                 recipients.map { resultMap(it, Outcome("failed", e.message ?: e.javaClass.simpleName, -1)) }
@@ -86,9 +102,21 @@ object SmsSender {
             it.codes.add(resultCode)
             it.latch.countDown()
         }
+        if (resultCode != Activity.RESULT_OK) late.remove(key)?.let { reportLateFailure(it) }
     }
 
-    private fun send(context: Context, recipients: List<String>, message: String, timeoutMs: Long): List<Map<String, Any?>> {
+    private fun reportLateFailure(message: Late) {
+        Log.w(TAG, "Pending SMS to ${message.recipient} failed after all")
+        lateFailureListener?.invoke(message.recipient, message.tag)
+    }
+
+    private fun send(
+        context: Context,
+        recipients: List<String>,
+        message: String,
+        timeoutMs: Long,
+        tag: String?,
+    ): List<Map<String, Any?>> {
         val unique = recipients.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
             Log.w(TAG, "SEND_SMS not granted")
@@ -96,6 +124,7 @@ object SmsSender {
         }
 
         val outcomes = LinkedHashMap<String, Outcome>()
+        val parts = HashMap<String, Int>()
         var remaining = unique
         val subscriptions = candidateSubscriptions(context)
         Log.i(TAG, "Sending SOS SMS to ${unique.size} recipient(s), SIM candidates: $subscriptions, ${message.length} chars")
@@ -113,13 +142,17 @@ object SmsSender {
                         failed += recipient
                     }
                     is Dispatch.Started -> {
+                        parts[recipient] = (parts[recipient] ?: 0) + dispatch.tracker.parts
                         val waitMs = (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0)
                         val completed = dispatch.tracker.latch.await(waitMs, TimeUnit.MILLISECONDS)
+                        // Registered before the result is read, so a failure cannot slip in between.
+                        if (!completed && tag != null) late[dispatch.key] = Late(recipient, tag)
                         pending.remove(dispatch.key)
                         val codes = dispatch.tracker.codes.toList()
                         val firstError = codes.firstOrNull { it != Activity.RESULT_OK }
                         when {
                             firstError != null -> {
+                                late.remove(dispatch.key)
                                 outcomes[recipient] = Outcome("failed", describe(firstError), subscriptionId)
                                 failed += recipient
                             }
@@ -133,7 +166,9 @@ object SmsSender {
             }
             remaining = failed
         }
-        return unique.map { resultMap(it, outcomes[it] ?: Outcome("failed", "Not attempted", -1)) }
+        return unique.map {
+            resultMap(it, outcomes[it] ?: Outcome("failed", "Not attempted", -1), parts[it] ?: 0)
+        }
     }
 
     /**
@@ -276,11 +311,12 @@ object SmsSender {
         else -> "Error code $code"
     }
 
-    private fun resultMap(recipient: String, outcome: Outcome): Map<String, Any?> = mapOf(
+    private fun resultMap(recipient: String, outcome: Outcome, parts: Int = 0): Map<String, Any?> = mapOf(
         "recipient" to recipient,
         "status" to outcome.status,
         "error" to outcome.error,
         "subscriptionId" to outcome.subscriptionId,
+        "parts" to parts,
     )
 
     /**

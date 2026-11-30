@@ -7,6 +7,7 @@ import 'package:geocoding/geocoding.dart';
 import 'package:geolocator/geolocator.dart';
 import 'safety_report_service.dart';
 import 'sos_cloud_dispatcher.dart';
+import 'sos_fix_source.dart';
 
 /// Reusable singleton service managing live GPS location tracking and throttled
 /// Firestore synchronization for active SOS emergencies and Safe Journeys.
@@ -49,6 +50,12 @@ class LiveTrackingService {
   /// Coordinates recorded at the time of the last Firestore write
   double? _lastWriteLat;
   double? _lastWriteLng;
+
+  /// True once this SOS session has marked the alert's location as live (`locationStale: false`).
+  bool _locationMarkedLive = false;
+
+  /// When this session last reached Firestore (the server confirmed the write), or null.
+  DateTime? get lastSuccessfulWriteAt => _lastWriteTime;
 
   /// Current reactive location notifier for UI and background monitors
   final ValueNotifier<Position?> currentPositionNotifier = ValueNotifier<Position?>(null);
@@ -113,6 +120,7 @@ class LiveTrackingService {
     _lastWriteTime = null;
     _lastWriteLat = null;
     _lastWriteLng = null;
+    _locationMarkedLive = false;
 
     if (initialPosition != null) {
       currentPositionNotifier.value = initialPosition;
@@ -135,6 +143,7 @@ class LiveTrackingService {
         ),
       ).listen(
         (position) {
+          SosFixSource.instance.addPosition(position);
           currentPositionNotifier.value = position;
           _checkAndSyncPosition(position);
         },
@@ -155,6 +164,14 @@ class LiveTrackingService {
     });
 
     return true;
+  }
+
+  /// Writes [position] (a fresh GPS fix found outside this service, e.g. by the SOS follow-up)
+  /// right away, skipping the write throttle. Does nothing when no session is running.
+  Future<void> pushFix(Position position) async {
+    if (!isTracking) return;
+    currentPositionNotifier.value = position;
+    await _syncLocationToCloud(position, force: true);
   }
 
   /// Evaluates throttling conditions and triggers cloud sync if met.
@@ -246,6 +263,17 @@ class LiveTrackingService {
         }).timeout(const Duration(seconds: 4)).catchError((Object e) {
           debugPrint('[LiveTracking] Notice extending SOS expiry: $e');
         }));
+        // A live fix now replaces any old "last seen" position the alert started with (once per
+        // session). Separate for the same reason as the expiry above.
+        if (!_locationMarkedLive) {
+          _locationMarkedLive = true;
+          unawaited(_firestore.collection('sos_alerts').doc(docId).update({
+            'locationStale': false,
+            'locationFixedAt': Timestamp.fromDate(position.timestamp),
+          }).timeout(const Duration(seconds: 4)).catchError((Object e) {
+            debugPrint('[LiveTracking] Notice marking SOS location live: $e');
+          }));
+        }
         final journeyId = mirrorJourneyId;
         if (journeyId != null) {
           unawaited(_firestore.collection('journeys').doc(journeyId).update({
@@ -317,6 +345,20 @@ class LiveTrackingService {
     debugPrint('[LiveTracking] 🛑 Live tracking stopped.');
   }
 
+  /// Android's cached position, only if it is under 2 minutes old: an older one may be from
+  /// somewhere else entirely (e.g. data was off while travelling) and must not be written as
+  /// the live location. The position stream supplies a real fix shortly after.
+  Future<Position?> _freshLastKnownPosition() async {
+    try {
+      final p = await Geolocator.getLastKnownPosition();
+      if (p == null) return null;
+      final age = DateTime.now().difference(p.timestamp).abs();
+      return age < const Duration(minutes: 2) ? p : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Checks Firestore on app launch: if the current user has an active SOS alert or journey,
   /// automatically resumes tracking.
   Future<void> autoResumeActiveSessions() async {
@@ -346,7 +388,7 @@ class LiveTrackingService {
         final alertDoc = activeSosSnap.docs.first;
         final alertId = alertDoc.id;
         debugPrint('[LiveTracking] 🔄 Auto-resuming active SOS tracking for $alertId');
-        final currentPos = await Geolocator.getLastKnownPosition();
+        final currentPos = await _freshLastKnownPosition();
         await startTrackingSession(
           sessionType: 'sos',
           documentId: alertId,
@@ -368,7 +410,7 @@ class LiveTrackingService {
         final journeyDoc = activeJourneySnap.docs.first;
         final journeyId = journeyDoc.id;
         debugPrint('[LiveTracking] 🔄 Auto-resuming active Journey tracking for $journeyId');
-        final currentPos = await Geolocator.getLastKnownPosition();
+        final currentPos = await _freshLastKnownPosition();
         await startTrackingSession(
           sessionType: 'journey',
           documentId: journeyId,
@@ -390,7 +432,7 @@ class LiveTrackingService {
         final rideDoc = activeRideSnap.docs.first;
         final rideId = rideDoc.id;
         debugPrint('[LiveTracking] 🔄 Auto-resuming active Ride tracking for $rideId');
-        final currentPos = await Geolocator.getLastKnownPosition();
+        final currentPos = await _freshLastKnownPosition();
         await startTrackingSession(
           sessionType: 'ride',
           documentId: rideId,

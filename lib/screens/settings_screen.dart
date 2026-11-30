@@ -25,6 +25,7 @@ import '../widgets/fake_call_caller_sheet.dart';
 import '../widgets/pin_input_dialog.dart';
 import 'background_reliability_screen.dart';
 import 'fake_call_voice_screen.dart';
+import 'follow_up_sms_screen.dart';
 import 'profile_screen.dart';
 import 'sos_history_screen.dart';
 import 'ride_history_screen.dart';
@@ -273,6 +274,16 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
                       setState(() => _smsAlerts = v);
                       await SmsSettings.setEnabled(v);
                     },
+                  ),
+                  _buildNavItem(
+                    icon: Icons.share_location_rounded,
+                    iconColor: AppColors.actionBlue,
+                    iconBg: AppColors.tintSky,
+                    label: 'Follow-up location SMS',
+                    subtitle: 'Texts your new location while SOS is active',
+                    onTap: () => Navigator.of(context).push(
+                      MaterialPageRoute(builder: (_) => const FollowUpSmsScreen()),
+                    ),
                   ),
                   // Low battery alert hidden for now.
                   // _buildToggleItem(

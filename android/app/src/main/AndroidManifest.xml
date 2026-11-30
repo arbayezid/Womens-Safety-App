@@ -110,7 +110,7 @@
         <service
             android:name=".SafetyDeadlineService"
             android:exported="false"
-            android:foregroundServiceType="specialUse">
+            android:foregroundServiceType="specialUse|location">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Sends the user's emergency SOS to their guardians when a personal-safety check-in timer expires without a response." />
@@ -121,8 +121,20 @@
         <service
             android:name=".PendantLinkService"
             android:exported="false"
-            android:foregroundServiceType="connectedDevice"
+            android:foregroundServiceType="connectedDevice|location"
             android:stopWithTask="false" />
+
+        <!-- Follow-up location SMS while an SOS is active, also with the app closed. specialUse is
+             the fallback when Android does not allow the location type at that moment. -->
+        <service
+            android:name=".SosFollowUpService"
+            android:exported="false"
+            android:foregroundServiceType="location|specialUse"
+            android:stopWithTask="false">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the user's emergency contacts updated by SMS while the user's SOS is active." />
+        </service>
 
         <!-- Restarts the pendant link if Android or a battery manager killed it -->
         <receiver

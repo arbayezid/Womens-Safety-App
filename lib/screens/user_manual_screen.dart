@@ -793,6 +793,7 @@ const List<_ManualSection> _sections = [
           'Siren on automatic SOS: plays the siren when a check-in timer runs out and an SOS is sent for you.',
           'Live location sharing: lets your emergency contacts see your location.',
           'SMS alerts: texts your contacts from your SIM. Turn it off to alert them in the app only; no text messages are sent.',
+          'Follow-up location SMS: while SOS is active, texts your new location to the contacts you choose, for example when you are moving without internet. Change how often, how many and who in Settings > Follow-up location SMS.',
         ],
       ),
     ],

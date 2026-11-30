@@ -13,6 +13,7 @@ import 'contact_service.dart';
 import 'contact_sync_service.dart';
 import 'notification_service.dart';
 import 'phone_registry_service.dart';
+import 'sos_follow_up_service.dart';
 
 /// Result wrapper for Google Authentication attempts.
 class AuthResult {
@@ -457,6 +458,9 @@ class AuthService {
   /// and any legacy device storage keys to guarantee complete account isolation.
   Future<void> signOut() async {
     try {
+      // 0. No more SOS follow-up SMS in this account's name
+      await SosFollowUpService.instance.stop('signedOut');
+
       // 1. Sign out from Firebase Auth and Google Sign-In
       if (_isFirebaseInitialized) {
         try {

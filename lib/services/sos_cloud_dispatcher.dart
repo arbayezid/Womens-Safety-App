@@ -25,8 +25,12 @@ class SosCloudDispatcher {
   /// Records an active SOS emergency in Firestore `sos_alerts` collection.
   ///
   /// Returns the generated [alertId] if successful, or null if unauthenticated or failed.
+  ///
+  /// [positionIsStale]: [position] is an old cached one ("last seen"), not a live fix. It is
+  /// stored with `locationStale` and its own time; live tracking replaces it once GPS locks.
   Future<String?> triggerCloudSos({
     Position? position,
+    bool positionIsStale = false,
     String? customNote,
     String source = 'SOS Button',
     String origin = 'manual',
@@ -255,7 +259,12 @@ class SosCloudDispatcher {
           'accuracy': accuracy,
           'address': humanAddress,
           'googleMapsUrl': mapsUrl,
+          if (position != null) 'fixedAt': Timestamp.fromDate(position.timestamp),
+          'stale': position != null && positionIsStale,
         },
+        // True while the only position is an old cached one; live tracking sets it to false.
+        'locationStale': position != null && positionIsStale,
+        if (position != null) 'locationFixedAt': Timestamp.fromDate(position.timestamp),
         'triggeredAt': FieldValue.serverTimestamp(),
         'timestamp': FieldValue.serverTimestamp(),
         'notifiedUids': recipientUids,
@@ -263,7 +272,8 @@ class SosCloudDispatcher {
           'linkedRideId': linkedRideId ?? RideCheckinService.instance.activeRide?.id,
         if (RideCheckinService.instance.activeRide != null)
           'linkedRide': RideCheckinService.instance.activeRide!.toMap(),
-        'recentTrail': position != null
+        // A stale "last seen" position is not part of the route she travelled during the SOS.
+        'recentTrail': position != null && !positionIsStale
             ? [
                 {
                   'latitude': latitude,

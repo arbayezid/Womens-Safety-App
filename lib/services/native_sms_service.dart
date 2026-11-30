@@ -10,7 +10,10 @@ class SmsSendResult {
   final String status;
   final String? error;
 
-  const SmsSendResult({required this.recipient, required this.status, this.error});
+  /// SMS handed to the radio for this recipient (segments, over all SIMs tried).
+  final int parts;
+
+  const SmsSendResult({required this.recipient, required this.status, this.error, this.parts = 0});
 
   /// The mobile network accepted the message.
   bool get isSent => status == 'sent';
@@ -36,10 +39,13 @@ class NativeSmsService {
 
   /// Sends [message] to every recipient and waits up to [timeout] for the network confirmations.
   /// Returns null when the native sender is unavailable (non-Android or tests).
+  /// With [tag], a message that is still unconfirmed at the end and fails later is reported to the
+  /// SOS follow-up service under that tag.
   Future<List<SmsSendResult>?> send(
     List<String> recipients,
     String message, {
     Duration timeout = const Duration(seconds: 12),
+    String? tag,
   }) async {
     if (!_isSupported || recipients.isEmpty) return null;
     try {
@@ -47,12 +53,14 @@ class NativeSmsService {
         'recipients': recipients,
         'message': message,
         'timeoutMs': timeout.inMilliseconds,
+        'tag': tag,
       });
       final results = (raw ?? const [])
           .map((m) => SmsSendResult(
                 recipient: m['recipient']?.toString() ?? '',
                 status: m['status']?.toString() ?? 'failed',
                 error: m['error']?.toString(),
+                parts: (m['parts'] as num?)?.toInt() ?? 0,
               ))
           .toList();
       debugPrint('[NativeSms] Results: $results');

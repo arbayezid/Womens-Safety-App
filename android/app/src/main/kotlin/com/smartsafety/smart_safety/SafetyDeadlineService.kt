@@ -64,13 +64,22 @@ class SafetyDeadlineService : Service() {
         return START_NOT_STICKY
     }
 
+    /** Stays up while the SOS follow-up relies on this service's foreground status. */
+    private val followUpHost: (Boolean) -> Unit = { needed -> if (!needed) stopIfIdle() }
+
+    override fun onCreate() {
+        super.onCreate()
+        SosFollowUpService.addHostListener(followUpHost)
+    }
+
     override fun onDestroy() {
+        SosFollowUpService.removeHostListener(followUpHost)
         handler.removeCallbacksAndMessages(null)
         DeadlineDartRunner.destroyHeadless()
         super.onDestroy()
     }
 
-    private fun enterForeground(): Boolean = try {
+    private fun enterForeground(withLocation: Boolean = true): Boolean = try {
         NotificationChannels.ensureCreated(this)
         val notification = NotificationCompat.Builder(this, NotificationChannels.GUARDIAN_PROTECTION)
             .setSmallIcon(R.mipmap.ic_launcher)
@@ -79,12 +88,19 @@ class SafetyDeadlineService : Service() {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
             .build()
-        val type = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
+        // Location as well when allowed, so an escalation's SOS can use GPS.
+        val type = if (Build.VERSION.SDK_INT >= 34) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+                (if (withLocation) LocationFgs.typeIfAllowed(this) else 0)
+        } else {
+            0
+        }
         ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
         true
     } catch (e: Exception) {
         Log.e(TAG, "startForeground failed", e)
-        false
+        // The location type was refused: run without it rather than not at all.
+        if (withLocation) enterForeground(withLocation = false) else false
     }
 
     private fun process(id: String) {
@@ -205,7 +221,7 @@ class SafetyDeadlineService : Service() {
     }
 
     private fun stopIfIdle() {
-        if (jobs.isNotEmpty()) return
+        if (jobs.isNotEmpty() || SosFollowUpService.needsHost) return
         DeadlineDartRunner.destroyHeadless()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()

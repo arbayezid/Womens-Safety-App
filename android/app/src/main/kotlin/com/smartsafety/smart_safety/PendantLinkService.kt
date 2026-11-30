@@ -67,6 +67,7 @@ class PendantLinkService : Service() {
         private const val RSSI_INTERVAL_MS = 20_000L
         private const val RECONNECT_MIN_MS = 1_000L
         private const val RECONNECT_MAX_MS = 30_000L
+        // Covers the SOS pipeline; SosFollowUpService then holds its own wake lock.
         private const val SOS_WAKE_MS = 3 * 60_000L
 
         /** True while the service exists in this process. */
@@ -158,6 +159,9 @@ class PendantLinkService : Service() {
         }
     }
 
+    /** The SOS follow-up could not become a foreground service itself: it uses this one's GPS access. */
+    private val followUpHost: (Boolean) -> Unit = { needed -> if (isRunning) enterForeground(withLocation = needed) }
+
     // ── Service lifecycle ────────────────────────────────────────────────────
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -165,6 +169,7 @@ class PendantLinkService : Service() {
     override fun onCreate() {
         super.onCreate()
         isRunning = true
+        SosFollowUpService.addHostListener(followUpHost)
         // System broadcasts still reach a not-exported receiver.
         ContextCompat.registerReceiver(
             this,
@@ -222,6 +227,7 @@ class PendantLinkService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        SosFollowUpService.removeHostListener(followUpHost)
         handler.removeCallbacksAndMessages(null)
         closeGatt()
         filter.onDisconnected()
@@ -503,11 +509,15 @@ class PendantLinkService : Service() {
     private fun triggerSos() {
         Log.i(TAG, "HARDWARE SOS from pendant $target")
         acquireSosWakeLock()
+        // GPS access for the SOS while the app is closed.
+        enterForeground(withLocation = true)
         DeadlineDartRunner.run(this, "hardwareSos", mapOf("source" to "ESP32 Hardware")) { result ->
             Log.i(TAG, "Hardware SOS result: $result")
             if (result == null || result == "skipped" || result == "failed") postSosFailureNotification()
             DeadlineDartRunner.destroyHeadless() // frees a headless engine only once nothing else uses it
             releaseSosWakeLock()
+            // Back to the plain pendant link, unless the follow-up SMS still rely on this service.
+            if (isRunning) enterForeground(withLocation = SosFollowUpService.needsHost)
         }
     }
 
@@ -675,10 +685,12 @@ class PendantLinkService : Service() {
             .build()
     }
 
-    private fun enterForeground(): Boolean = try {
+    /** [withLocation]: during a pendant SOS, so its pipeline can use GPS. */
+    private fun enterForeground(withLocation: Boolean = false): Boolean = try {
         NotificationChannels.ensureCreated(this)
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                (if (withLocation) LocationFgs.typeIfAllowed(this) else 0)
         } else {
             0
         }
@@ -686,7 +698,8 @@ class PendantLinkService : Service() {
         true
     } catch (e: Exception) {
         Log.e(TAG, "startForeground failed", e)
-        false
+        // The location type was refused: keep the pendant link running without it.
+        if (withLocation) enterForeground() else false
     }
 
     private fun updateNotification() {

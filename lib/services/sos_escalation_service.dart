@@ -3,12 +3,15 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart';
+import 'package:geolocator/geolocator.dart' show Position;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:telephony/telephony.dart';
 import '../models/activity_model.dart';
 import 'activity_service.dart';
 import 'contact_service.dart';
 import 'emergency_service.dart';
+import 'live_tracking_service.dart';
+import 'sms_budget.dart';
 import 'sms_settings.dart';
 import 'safety_deadline_service.dart';
 
@@ -167,7 +170,13 @@ class SosEscalationService {
     _activeAlertId = alertId;
     _senderName = (data['senderName'] ?? data['sender_name'])?.toString() ?? previousName;
     final docMaps = data['google_maps_url']?.toString() ?? '';
-    _mapsUrl = docMaps.isNotEmpty ? docMaps : previousMaps;
+    // An alert that still only has an old cached position says so, instead of passing it off
+    // as the current location.
+    _mapsUrl = docMaps.isEmpty
+        ? previousMaps
+        : data['locationStale'] == true
+            ? '$docMaps (last seen, live GPS not available yet)'
+            : docMaps;
     try {
       if (stage == 1) {
         await _executeStage1(alertId);
@@ -234,7 +243,7 @@ class SosEscalationService {
     final regularContacts = contacts.where((c) => !c.isBackup).toList();
 
     final name = _senderName ?? 'User';
-    final locationUrl = _mapsUrl ?? 'Location tracking active in app';
+    final locationUrl = _currentLocationText() ?? _mapsUrl ?? 'Location tracking active in app';
     // Settings > SMS alerts off: backups are still added to the in-app alert below.
     final bool smsEnabled = await SmsSettings.isEnabled();
 
@@ -247,6 +256,7 @@ class SosEscalationService {
               'EMERGENCY ESCALATION: $name triggered SOS. Emergency contacts have not responded after 3 minutes. You are alerted as backup. Location: $locationUrl';
           try {
             await _telephony.sendSms(to: formattedPhone, message: msg, isMultipart: false);
+            await SmsBudgetStore.record(1);
             debugPrint('[SosEscalation] ✉️ Sent Stage 1 backup SMS to $formattedPhone');
           } catch (e) {
             debugPrint('[SosEscalation] Failed sending backup SMS to $formattedPhone: $e');
@@ -264,6 +274,7 @@ class SosEscalationService {
               'UPDATE: No one has responded to $name\'s emergency SOS yet. Current location: $locationUrl';
           try {
             await _telephony.sendSms(to: formattedPhone, message: updateMsg, isMultipart: false);
+            await SmsBudgetStore.record(1);
           } catch (e) {
             debugPrint('[SosEscalation] Failed sending update SMS to $formattedPhone: $e');
           }
@@ -337,6 +348,28 @@ class SosEscalationService {
         timestamp: DateTime.now(),
       ),
     );
+  }
+
+  /// The newest GPS position taken during this SOS (the follow-up fix or live tracking), as a
+  /// map link, marked with its age once it is older than a live fix. Null when there is none.
+  String? _currentLocationText() {
+    final emergency = EmergencyService.instance;
+    Position? newest;
+    for (final p in [
+      emergency.latestFreshFix.value,
+      LiveTrackingService.instance.isTracking
+          ? LiveTrackingService.instance.currentPositionNotifier.value
+          : null,
+    ]) {
+      if (p == null) continue;
+      final current = newest;
+      if (current == null || p.timestamp.isAfter(current.timestamp)) newest = p;
+    }
+    final p = newest;
+    if (p == null) return null;
+    final link = emergency.buildSmsMapsLink(p.latitude, p.longitude);
+    final age = DateTime.now().difference(p.timestamp);
+    return age < EmergencyService.freshFixMaxAge ? link : '$link (${emergency.formatAgo(age)})';
   }
 
   /// Cancels ongoing timers and listeners for escalation

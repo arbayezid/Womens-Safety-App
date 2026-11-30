@@ -45,17 +45,15 @@ void main() {
   });
 
   group('Phase 2: SosEscalationService Pure Timing & Configuration Tests', () {
-    test('Default escalation configuration matches specifications (3m / 8m)', () {
+    test('Default escalation configuration matches specifications (3m)', () {
       final service = SosEscalationService.instance;
       expect(service.config.stage1Seconds, equals(180)); // 3 minutes
-      expect(service.config.stage2Seconds, equals(480)); // 8 minutes
     });
 
     test('Custom escalation configuration updates correctly', () {
       final service = SosEscalationService.instance;
-      service.setConfig(const EscalationConfig(stage1Seconds: 10, stage2Seconds: 25));
+      service.setConfig(const EscalationConfig(stage1Seconds: 10));
       expect(service.config.stage1Seconds, equals(10));
-      expect(service.config.stage2Seconds, equals(25));
 
       // Reset back to production defaults
       service.setConfig(const EscalationConfig());
